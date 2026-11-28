@@ -1,15 +1,4 @@
 # -*- coding: utf-8 -*-
-"""
-build_dataset.py — сборка датасета для задачи обнаружения аномалий в выручке.
-
-Как использовать:
-  1. Положи этот файл в корень проекта рядом с online_retail_II.csv.
-  2. Запусти:  python build_dataset.py
-  3. В корне появится anomaly_dataset.xlsx (листы: dataset, candidates_for_labeling, data_dictionary)
-     и папка figures с графиками EDA.
-
-Скрипт сам найдёт CSV в корне (или в data/), ничего настраивать не нужно.
-"""
 import os
 import glob
 import numpy as np
