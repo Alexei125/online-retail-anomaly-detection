@@ -1,260 +1,243 @@
 # -*- coding: utf-8 -*-
+"""
+build_dataset.py — пайплайн подготовки датасета для задачи обнаружения
+аномалий в дневной выручке интернет-магазина (Online Retail II).
+
+Запуск из корня проекта (рядом с online_retail_II.csv):
+    python build_dataset.py
+
+На выходе (создаются в той же папке):
+    anomaly_dataset.xlsx           — датасет: листы dataset / candidates_for_labeling / data_dictionary
+    anomaly_dataset.csv            — основной датасет (для ML-пайплайна)
+    candidates_for_labeling.csv    — дни-кандидаты для ручной разметки
+    data_dictionary.csv            — описание колонок
+    figures/fig1..fig4.png         — графики EDA для отчёта
+"""
+
 import os
-import glob
 import numpy as np
 import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
-# ----------------------------------------------------------------------
-# Конфигурация — все решения пайплайна собраны здесь явно
-# ----------------------------------------------------------------------
-SERVICE_CODES = {          # служебные строки, не товары (учётные проводки)
-    "B", "POST", "M", "BANK CHARGES", "ADJUST", "DOT", "C2",
-}
-Z_THRESHOLD = 2.5          # порог |z| для отбора кандидатов в аномалии
-ROLL_WINDOW = 14           # окно скользящего среднего, дней
-TRAIN_SHARE = 0.8          # доля первых дней (по времени) в train
+# ----------------------------- конфигурация ---------------------------------
+
+CSV_CANDIDATES = ["online_retail_II.csv", "data/online_retail_II.csv"]
 OUT_XLSX = "anomaly_dataset.xlsx"
-OUT_FIGDIR = "figures"
+OUT_CSV = "anomaly_dataset.csv"
+OUT_CAND_CSV = "candidates_for_labeling.csv"
+OUT_DICT_CSV = "data_dictionary.csv"
+FIG_DIR = "figures"
+
+# Служебные коды StockCode: не товары. Их суммы НЕ включаем в выручку дня,
+# но сохраняем отдельной колонкой adj_revenue (признак "админ-активности").
+# Особый случай — код B ("Adjust bad debt"): бухгалтерские списания долгов,
+# суммарно -147 614 GBP. Именно он создавал ложные отрицательные "провалы".
+SERVICE_CODES = {"POST", "M", "BANK CHARGES", "ADJUST", "DOT", "C2", "B"}
+
+Z_THRESHOLD = 2.5   # правило отбора кандидатов: |z| > 2.5 от 14-дневного среднего
+TRAIN_SHARE = 0.8   # доля train в хронологическом сплите
 
 
-# ----------------------------------------------------------------------
-# 1. Поиск и загрузка исходных данных
-# ----------------------------------------------------------------------
-def find_csv() -> str:
-    """Ищет online_retail_II.csv в корне и в data/."""
-    for pattern in ("online_retail_II.csv", "data/online_retail_II.csv",
-                    "data/*.csv", "*.csv"):
-        hits = glob.glob(pattern)
-        if hits:
-            return hits[0]
-    raise FileNotFoundError(
-        "Не найден online_retail_II.csv — положи его рядом со скриптом "
-        "или в папку data/"
-    )
+# ----------------------------- загрузка и чистка -----------------------------
+
+def find_csv():
+    for p in CSV_CANDIDATES:
+        if os.path.exists(p):
+            return p
+    raise FileNotFoundError("Не найден online_retail_II.csv — положите его рядом со скриптом или в data/")
 
 
-def load_data(path: str) -> pd.DataFrame:
-    df = pd.read_csv(
-        path,
-        encoding="cp1252",  # кодировка исходника; при ошибке поменяй на utf-8
-        parse_dates=["InvoiceDate"],
-    )
-    df["Invoice"] = df["Invoice"].astype(str)
-    return df
-
-
-# ----------------------------------------------------------------------
-# 2. Флаги качества и предобработка
-# ----------------------------------------------------------------------
-def add_flags(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    df["is_cancel"] = df["Invoice"].str.startswith("C")  # отмена заказа
-    df["is_return"] = (df["Quantity"] < 0) & ~df["is_cancel"]  # возврат без C
-    df["is_service"] = df["StockCode"].astype(str).str.strip().isin(SERVICE_CODES)
-    df["is_nonpositive_price"] = df["Price"] <= 0
-    # ВАЖНО: дубликаты удаляем до агрегации — иначе выручка завышена.
-    # В исходных данных их 34 335 строк (3,2%).
-    n_dup = df.duplicated().sum()
-    df = df.drop_duplicates()
-    print(f"[clean] удалено дубликатов строк: {n_dup}")
-    return df
-
-
-# ----------------------------------------------------------------------
-# 3. Агрегация до дневного уровня
-# ----------------------------------------------------------------------
-def build_daily(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    df["revenue"] = df["Quantity"] * df["Price"]
-    df["date"] = df["InvoiceDate"].dt.normalize()
-
-    # служебные проводки НЕ выбрасываем, а уносим в отдельную колонку:
-    # они создают ложные "провалы" выручки (код B = списание bad debt)
-    trade = df[~df["is_service"]]
-    service = df[df["is_service"]]
-
-    sales = trade.loc[trade["Quantity"] > 0].groupby("date")["revenue"].sum()
-    rets = trade.loc[trade["Quantity"] < 0].groupby("date")["revenue"].sum()
-
-    daily = pd.DataFrame({
-        "revenue": trade.groupby("date")["revenue"].sum(),
-        "sales_revenue": sales,
-        "return_revenue": rets,
-        "adj_revenue": service.groupby("date")["revenue"].sum(),
-        "n_transactions": trade.groupby("date")["Invoice"].nunique(),
-        "n_cancel": df[df["is_cancel"]].groupby("date")["Invoice"].nunique(),
-        "n_return": df[df["is_return"]].groupby("date")["Invoice"].nunique(),
-        "n_customers": trade.dropna(subset=["Customer ID"]).groupby("date")["Customer ID"].nunique(),
-    }).fillna(0.0)
-
-    daily.index.name = "date"
-    return daily.sort_index()
-
-
-def add_calendar_and_features(daily: pd.DataFrame) -> pd.DataFrame:
-    d = daily.copy()
-    d["dow"] = d.index.day_of_week
-    d["month"] = d.index.month
-
-    # Лаги и скользящие считаем ТОЛЬКО по прошлому (shift(1)) —
-    # иначе в признаки попадает сам день и возникает утечка будущего
-    for col, lag in (("revenue", 1), ("revenue", 7)):
-        d[f"rev_lag{lag}"] = d["revenue"].shift(lag)
-    for w in (7, 14, 28):
-        d[f"rev_ma{w}"] = d["revenue"].shift(1).rolling(w).mean()
-        d[f"rev_std{w}"] = d["revenue"].shift(1).rolling(w).std()
-
-    # аномал-скор: отклонение от 14-дневного скользящего среднего
-    d["z_rolling"] = (d["revenue"] - d[f"rev_ma{ROLL_WINDOW}"]) / d[f"rev_std{ROLL_WINDOW}"]
-    d["is_candidate"] = d["z_rolling"].abs() > Z_THRESHOLD
-
-    # пустая колонка под ручную разметку (1 — аномалия, 0 — норма)
-    d["label"] = np.nan
-    return d
-
-
-def add_split(d: pd.DataFrame) -> pd.DataFrame:
-    n_train = int(len(d) * TRAIN_SHARE)
-    d = d.copy()
-    d["split"] = "train"
-    d.iloc[n_train:, d.columns.get_loc("split")] = "test"
-    print(f"[split] train: {n_train} дней (до {d.index[n_train-1].date()}), "
-          f"test: {len(d) - n_train} дней (с {d.index[n_train].date()})")
-    return d
-
-
-# ----------------------------------------------------------------------
-# 4. Сводка по качеству исходных данных (для отчёта)
-# ----------------------------------------------------------------------
-def data_quality_report(df_raw: pd.DataFrame) -> dict:
-    q = {
-        "rows_raw": len(df_raw),
-        "duplicates": int(df_raw.duplicated().sum()),
-        "na_customer": int(df_raw["Customer ID"].isna().sum()),
-        "na_description": int(df_raw["Description"].isna().sum()),
-        "cancels": int(df_raw["Invoice"].str.startswith("C").sum()),
-        "negative_qty_no_c": int(((df_raw["Quantity"] < 0)
-                                  & ~df_raw["Invoice"].str.startswith("C")).sum()),
-        "price_le0": int((df_raw["Price"] <= 0).sum()),
+def quality_report(df: pd.DataFrame) -> dict:
+    inv = df["Invoice"].astype(str).str.upper()
+    b = df[df["StockCode"] == "B"]
+    return {
+        "rows_raw": len(df),
+        "duplicates": int(df.duplicated().sum()),
+        "na_customer": int(df["Customer ID"].isna().sum()),
+        "na_description": int(df["Description"].isna().sum()),
+        "cancels": int(inv.str.startswith("C").sum()),
+        "negative_qty_no_c": int(((df["Quantity"] < 0) & ~inv.str.startswith("C")).sum()),
+        "price_le0": int((df["Price"] <= 0).sum()),
+        "code_B_rows": len(b),
+        "code_B_revenue": round(float((b["Quantity"] * b["Price"]).sum()), 2),
     }
-    b = df_raw[df_raw["StockCode"].astype(str).str.strip() == "B"]
-    q["code_B_rows"] = len(b)
-    q["code_B_revenue"] = float((b["Quantity"] * b["Price"]).sum())
-    return q
 
 
-# ----------------------------------------------------------------------
-# 5. Графики EDA
-# ----------------------------------------------------------------------
-def make_figures(d: pd.DataFrame) -> None:
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+# ----------------------------- дневная агрегация -----------------------------
 
-    os.makedirs(OUT_FIGDIR, exist_ok=True)
+def build_daily(df: pd.DataFrame) -> pd.DataFrame:
+    """Агрегация транзакций до уровня дня + признаки без утечки будущего."""
+    daily = pd.DataFrame(index=sorted(df["date"].unique()))
+    daily.index.name = "date"
 
-    # fig1: дневная выручка
-    fig, ax = plt.subplots(figsize=(12, 4))
-    ax.plot(d.index, d["revenue"], lw=0.7, color="tab:blue")
-    ax.set_title("Daily revenue (service codes excluded)")
-    ax.set_ylabel("GBP")
-    fig.tight_layout()
-    fig.savefig(f"{OUT_FIGDIR}/fig1_daily_revenue.png", dpi=150)
-    plt.close(fig)
+    ns = df[~df["is_service"]]  # торговые строки (без служебных кодов)
 
-    # fig2: распределение
-    fig, ax = plt.subplots(figsize=(8, 4))
-    ax.hist(d["revenue"], bins=60, color="tab:blue", edgecolor="white")
-    ax.axvline(d["revenue"].mean(), color="red", ls="--",
-               label=f"mean = {d['revenue'].mean():,.0f}")
-    ax.axvline(d["revenue"].median(), color="orange", ls="--",
-               label=f"median = {d['revenue'].median():,.0f}")
-    ax.set_title("Distribution of daily revenue")
-    ax.legend()
-    fig.tight_layout()
-    fig.savefig(f"{OUT_FIGDIR}/fig2_hist.png", dpi=150)
-    plt.close(fig)
+    daily["revenue"] = ns.groupby("date")["revenue_line"].sum()
+    daily["sales_revenue"] = (
+        ns.loc[ns["revenue_line"] > 0].groupby("date")["revenue_line"].sum()
+        .reindex(daily.index, fill_value=0.0)
+    )
+    daily["return_revenue"] = (
+        ns.loc[ns["revenue_line"] < 0].groupby("date")["revenue_line"].sum()
+        .reindex(daily.index, fill_value=0.0)
+    )
+    daily["adj_revenue"] = (
+        df.loc[df["is_service"]].groupby("date")["revenue_line"].sum()
+        .reindex(daily.index, fill_value=0.0)
+    )
+    daily["n_transactions"] = ns.groupby("date").size()
+    daily["n_invoices"] = ns.groupby("date")["Invoice"].nunique()
+    daily["n_cancels"] = (
+        ns.loc[ns["is_cancel"]].groupby("date").size().reindex(daily.index, fill_value=0)
+    )
+    daily["n_customers"] = ns.groupby("date")["Customer ID"].nunique()
+    daily["n_items"] = ns.groupby("date")["StockCode"].nunique()
+    daily["dow"] = daily.index.day_of_week
+    daily["month"] = daily.index.month
 
-    # fig3: месячная выручка
-    m = d["revenue"].resample("MS").sum() / 1e6
-    fig, ax = plt.subplots(figsize=(10, 4))
-    ax.bar(m.index, m.values, width=20, color="tab:blue")
-    ax.set_title("Monthly revenue, mln GBP")
-    fig.tight_layout()
-    fig.savefig(f"{OUT_FIGDIR}/fig3_monthly.png", dpi=150)
-    plt.close(fig)
+    # Признаки считаем ТОЛЬКО по прошлому (shift(1)) — защита от утечки будущего.
+    for lag in (1, 7):
+        daily[f"lag_{lag}"] = daily["revenue"].shift(lag)
+    for w in (7, 14, 28):
+        daily[f"roll_mean_{w}"] = daily["revenue"].shift(1).rolling(w).mean()
+        daily[f"roll_std_{w}"] = daily["revenue"].shift(1).rolling(w).std()
 
-    # fig4: по дням недели
-    dow = d.groupby("dow")["revenue"].mean()
-    names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-    fig, ax = plt.subplots(figsize=(7, 4))
-    ax.bar([names[i] for i in dow.index], dow.values, color="tab:blue")
-    ax.set_title("Mean daily revenue by weekday")
-    fig.tight_layout()
-    fig.savefig(f"{OUT_FIGDIR}/fig4_dow.png", dpi=150)
-    plt.close(fig)
+    # Аномал-скор: отклонение выручки от 14-дневного скользящего среднего.
+    daily["z_rolling"] = (daily["revenue"] - daily["roll_mean_14"]) / daily["roll_std_14"]
+    # Кандидаты в аномалии: |z| > порога; субботы исключаем (магазин не работал).
+    daily["is_candidate"] = (daily["z_rolling"].abs() > Z_THRESHOLD) & (daily["dow"] != 5)
 
-
-# ----------------------------------------------------------------------
-# 6. Словарь данных
-# ----------------------------------------------------------------------
-def data_dictionary() -> pd.DataFrame:
-    return pd.DataFrame([
-        ("revenue", "Итоговая выручка дня: сумма Quantity*Price (включая возвраты), без служебных кодов"),
-        ("sales_revenue", "Положительная часть выручки (продажи)"),
-        ("return_revenue", "Отрицательная часть (возвраты и отмены, <= 0)"),
-        ("adj_revenue", "Служебные проводки (B, POST, M, BANK CHARGES, ADJUST, DOT, C2) — вынесены из выручки"),
-        ("n_transactions", "Число уникальных инвойсов за день"),
-        ("n_cancel", "Число инвойсов-отмен (префикс C) за день"),
-        ("n_return", "Число строк-возвратов без префикса C за день"),
-        ("n_customers", "Число уникальных клиентов (гости без Customer ID не считаются)"),
-        ("dow", "День недели 0-6 (пн-вс); суббот в данных практически нет"),
-        ("month", "Месяц 1-12 (для сезонности)"),
-        ("rev_lag1", "Выручка вчера"),
-        ("rev_lag7", "Выручка неделю назад"),
-        ("rev_ma7/14/28", "Скользящее среднее за окно, посчитано по shift(1) — без утечки"),
-        ("rev_std7/14/28", "Скользящее std за окно, посчитано по shift(1)"),
-        ("z_rolling", "Аномал-скор: (revenue - ma14) / std14"),
-        ("is_candidate", "True, если |z_rolling| > 2.5 — кандидат на ручную разметку"),
-        ("label", "Пустая колонка под ручную разметку: 1 — аномалия, 0 — норма"),
-        ("split", "train — первые 80% дней по времени; test — последние 20%"),
-    ], columns=["column", "description"])
+    # Хронологический сплит: первые 80% дней — train, последние — test.
+    n_train = int(TRAIN_SHARE * len(daily))
+    daily["split"] = "train"
+    daily.iloc[n_train:, daily.columns.get_loc("split")] = "test"
+    # Пустая колонка под ручную разметку (заполняется экспертами).
+    daily["label"] = np.nan
+    return daily
 
 
-# ----------------------------------------------------------------------
-# main
-# ----------------------------------------------------------------------
+# ----------------------------- графики EDA -----------------------------------
+
+def make_figures(daily: pd.DataFrame) -> None:
+    os.makedirs(FIG_DIR, exist_ok=True)
+    idx = daily.index
+
+    # fig1: дневная выручка за весь период
+    fig, ax = plt.subplots(figsize=(14, 5))
+    ax.plot(idx, daily["revenue"], lw=0.8, color="steelblue")
+    cand = daily[daily["is_candidate"]]
+    ax.scatter(cand.index, cand["revenue"], color="crimson", s=25, zorder=3, label="кандидаты (|z|>2.5)")
+    ax.set_title("Дневная выручка, Online Retail II (без служебных кодов)")
+    ax.set_ylabel("GBP"); ax.legend(); ax.grid(alpha=0.3)
+    fig.tight_layout(); fig.savefig(f"{FIG_DIR}/fig1_daily_revenue.png", dpi=130); plt.close(fig)
+
+    # fig2: распределение дневной выручки
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.hist(daily["revenue"], bins=40, color="steelblue", edgecolor="white")
+    ax.axvline(daily["revenue"].mean(), color="crimson", ls="--", label=f"mean={daily['revenue'].mean():,.0f}")
+    ax.axvline(daily["revenue"].median(), color="orange", ls="--", label=f"median={daily['revenue'].median():,.0f}")
+    ax.set_title("Распределение дневной выручки"); ax.set_xlabel("GBP"); ax.legend(); ax.grid(alpha=0.3)
+    fig.tight_layout(); fig.savefig(f"{FIG_DIR}/fig2_hist.png", dpi=130); plt.close(fig)
+
+    # fig3: помесячная выручка (сезонность)
+    monthly = daily["revenue"].groupby(idx.to_period("M")).sum() / 1e6
+    fig, ax = plt.subplots(figsize=(14, 5))
+    ax.bar(range(len(monthly)), monthly.values, color="steelblue")
+    ax.set_xticks(range(len(monthly)))
+    ax.set_xticklabels([str(p) for p in monthly.index], rotation=60, ha="right", fontsize=8)
+    ax.set_title("Помесячная выручка (млн GBP): пик ноябрь-декабрь")
+    ax.set_ylabel("млн GBP"); ax.grid(alpha=0.3, axis="y")
+    fig.tight_layout(); fig.savefig(f"{FIG_DIR}/fig3_monthly.png", dpi=130); plt.close(fig)
+
+    # fig4: выручка по дням недели
+    dow_names = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+    by_dow = daily.groupby("dow")["revenue"].mean()
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.bar([dow_names[d] for d in by_dow.index], by_dow.values, color="steelblue")
+    ax.set_title("Средняя выручка по дням недели (суббота — не рабочий день)")
+    ax.set_ylabel("GBP"); ax.grid(alpha=0.3, axis="y")
+    fig.tight_layout(); fig.savefig(f"{FIG_DIR}/fig4_dow.png", dpi=130); plt.close(fig)
+
+    print(f"[fig] сохранено 4 графика в {FIG_DIR}/")
+
+
+# ----------------------------- словарь данных --------------------------------
+
+DATA_DICTIONARY = [
+    ("date", "Дата торгового дня"),
+    ("revenue", "Выручка дня: сумма Quantity*Price по торговым строкам (включая возвраты); служебные коды исключены"),
+    ("sales_revenue", "Положительная часть выручки (продажи)"),
+    ("return_revenue", "Отрицательная часть выручки (возвраты и отмены)"),
+    ("adj_revenue", "Сумма служебных проводок дня (POST, M, BANK CHARGES, ADJUST, DOT, C2, B); в выручку не входит"),
+    ("n_transactions", "Число торговых строк за день"),
+    ("n_invoices", "Число уникальных инвойсов за день"),
+    ("n_cancels", "Число строк-отмен (Invoice с префиксом C)"),
+    ("n_customers", "Число уникальных клиентов за день"),
+    ("n_items", "Число уникальных товаров за день"),
+    ("dow", "День недели (0=пн ... 6=вс); суббот почти нет — магазин не работал"),
+    ("month", "Месяц (1-12)"),
+    ("lag_1", "Выручка предыдущего дня"),
+    ("lag_7", "Выручка 7 дней назад"),
+    ("roll_mean_7/14/28", "Скользящее среднее выручки за окно; считалось по прошлому (shift(1))"),
+    ("roll_std_7/14/28", "Скользящее std выручки за окно; считалось по прошлому (shift(1))"),
+    ("z_rolling", "Отклонение выручки от 14-дневного скользящего среднего в сигмах"),
+    ("is_candidate", "Флаг кандидата в аномалии: |z_rolling|>2.5 и не суббота; отправляется на ручную разметку"),
+    ("split", "Хронологический сплит: train = первые 80% дней, test = последние 20%"),
+    ("label", "Целевая метка дня: 1 = аномалия, 0 = норма; заполняется вручную (этап 2 схемы разметки)"),
+]
+
+
+# ----------------------------- main -------------------------------------------
+
 def main():
     path = find_csv()
     print(f"[load] {path}")
+    df = pd.read_csv(path)
 
-    df = load_data(path)
-    q = data_quality_report(df)
-    print("[quality] ДО чистки:",
-          "; ".join(f"{k}={v}" for k, v in q.items()))
+    q = quality_report(df)
+    print("[quality] ДО чистки: " + "; ".join(f"{k}={v:,}" for k, v in q.items()))
 
-    df = add_flags(df)
+    df = df.drop_duplicates()
+    print(f"[clean] удалено дубликатов строк: {q['duplicates']:,}")
+
+    df["InvoiceDate"] = pd.to_datetime(df["InvoiceDate"])
+    df["date"] = df["InvoiceDate"].dt.normalize()
+    df["revenue_line"] = df["Quantity"] * df["Price"]
+    df["is_service"] = df["StockCode"].isin(SERVICE_CODES)
+    df["is_cancel"] = df["Invoice"].astype(str).str.upper().str.startswith("C")
+
     daily = build_daily(df)
-    daily = add_calendar_and_features(daily)
-    daily = add_split(daily)
-
+    n_train = int((daily["split"] == "train").sum())
+    n_test = int((daily["split"] == "test").sum())
+    boundary = daily.index[n_train - 1].date()
+    print(f"[split] train: {n_train} дней (до {boundary}), test: {len(daily) - n_train} дней (с {daily.index[n_train].date()})")
     print(f"[daily] дней: {len(daily)}, кандидатов в аномалии: {int(daily['is_candidate'].sum())}")
-    print(f"[daily] выручка min={daily['revenue'].min():,.0f} "
-          f"max={daily['revenue'].max():,.0f} mean={daily['revenue'].mean():,.0f}")
+    r = daily["revenue"]
+    print(f"[daily] выручка min={r.min():,.0f} max={r.max():,.0f} mean={r.mean():,.0f}")
 
     make_figures(daily)
 
-    dd = data_dictionary()
-    candidates = daily[daily["is_candidate"]][["revenue", "z_rolling"]].copy()
-    candidates["date"] = candidates.index
-    candidates = candidates.reset_index(drop=True)[["date", "revenue", "z_rolling"]]
+    out = daily.reset_index()
+    out.to_csv(OUT_CSV, index=False)
+    cand = out[out["is_candidate"]].copy()
+    cand.to_csv(OUT_CAND_CSV, index=False)
+    pd.DataFrame(DATA_DICTIONARY, columns=["column", "description"]).to_csv(OUT_DICT_CSV, index=False)
+    print(f"[csv] сохранены {OUT_CSV}, {OUT_CAND_CSV}, {OUT_DICT_CSV}")
 
-    with pd.ExcelWriter(OUT_XLSX, engine="openpyxl") as writer:
-        daily.reset_index().to_excel(writer, sheet_name="dataset", index=False)
-        candidates.to_excel(writer, sheet_name="candidates_for_labeling", index=False)
-        dd.to_excel(writer, sheet_name="data_dictionary", index=False)
+    try:
+        import openpyxl  # noqa: F401
+        with pd.ExcelWriter(OUT_XLSX, engine="openpyxl") as writer:
+            out.to_excel(writer, sheet_name="dataset", index=False)
+            cand.to_excel(writer, sheet_name="candidates_for_labeling", index=False)
+            pd.DataFrame(DATA_DICTIONARY, columns=["column", "description"]).to_excel(
+                writer, sheet_name="data_dictionary", index=False)
+        print(f"[xlsx] сохранён {OUT_XLSX}")
+    except ModuleNotFoundError:
+        print(f"[xlsx] openpyxl не установлен — XLSX пропущен, CSV-файлы уже сохранены")
 
-    print(f"[done] создан {OUT_XLSX} и папка {OUT_FIGDIR}/ с 4 графиками")
+    print("[done] датасет готов.")
 
 
 if __name__ == "__main__":
